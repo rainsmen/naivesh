@@ -53,7 +53,7 @@ SCRIPT_PATH=""
 [[ -f "${BASH_SOURCE[0]}" ]] && SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || true)"
 SCRIPT_DIR="${SCRIPT_PATH%/*}"
 REPO_URL="${REPO_URL:-https://raw.githubusercontent.com/rainsmen/naivesh/main}"
-BUNDLED_CADDY_VERSION="v2.11.2"
+BUNDLED_CADDY_VERSION="v2.11.9"
 # 预编译 caddy 发布在 GitHub Releases，不放入 git 仓库
 RELEASE_URL="${RELEASE_URL:-https://github.com/rainsmen/naivesh/releases/download/caddy-${BUNDLED_CADDY_VERSION}}"
 
@@ -99,8 +99,8 @@ GO_MIN_MINOR=21
 # 依赖包及其 SHA256 (与 assets/SHA256SUMS 保持一致)
 declare -gA ASSET_SHA256=(
     [acme.sh]="9059b81b424904fc574b2d2c314878dbeb69404f44d7bc5125e36f8f51f7d268"
-    [caddy2-naive-linux-amd64.tar.gz]="a8b4a273e59bcb0994da0f06afc942e71e01f80f78f35b7c82913c2b573cc75e"
-    [caddy2-naive-linux-arm64.tar.gz]="119dad3dc2d67dc39ea4a77c53594dd743a6b30854fd0a0b53ce92c66b31c088"
+    [caddy2-naive-linux-amd64.tar.gz]="1a869e7142084eb32a8ea790f0a09f6b3815cfd21320b91cbc5f0693f093ac2e"
+    [caddy2-naive-linux-arm64.tar.gz]="ecf4218ec5292772c5359306143602a4d77082dbc4fdb18bd4182e73c2b843bf"
 )
 
 declare -gA USER_PASS USER_EMAIL DOMAIN_BACKEND DOMAIN_CERT DOMAIN_KEY DOMAIN_CERT_SRC
