@@ -14,3 +14,7 @@ scratch/
 
 # 预编译二进制发布在 GitHub Releases，不提交到仓库
 assets/*.tar.gz
+*.tar.gz
+dist/
+assets/caddy
+assets/caddy-naive

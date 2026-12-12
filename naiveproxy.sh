@@ -4,7 +4,18 @@
 # 功能：多用户、多域名、自动化证书申请与续期、多端口复用、HTTP/3 支持、安全加固
 #===============================================================================
 
-export LANG=en_US.UTF-8
+init_locale(){
+    local avail loc
+    avail=$(locale -a 2>/dev/null || true)
+    for loc in C.UTF-8 C.utf8 en_US.UTF-8 en_US.utf8; do
+        if grep -Fqx "$loc" <<< "$avail"; then
+            export LANG="$loc"
+            return 0
+        fi
+    done
+    export LANG=C
+}
+init_locale
 shopt -s nullglob
 
 #===============================================================================
@@ -62,6 +73,7 @@ FW_PREF_FILE="$CONFIG_DIR/firewall.pref"
 ACME_HOOK="$CONFIG_DIR/acme-hook.sh"
 CADDYFILE="$CONFIG_DIR/Caddyfile"
 BACKUP_CADDYFILE="$CONFIG_DIR/reCaddyfile"
+UPSTREAM_CADDY="$CONFIG_DIR/upstream.caddy"
 FALLBACK_CERT_DIR="$CONFIG_DIR/certs/_fallback"
 FALLBACK_CERT="$FALLBACK_CERT_DIR/cert.crt"
 FALLBACK_KEY="$FALLBACK_CERT_DIR/private.key"
@@ -78,7 +90,7 @@ LEGACY_VERSION_FILE="/etc/caddy/version"
 NAIVE_DIR="/root/naive"
 ACME_HOME="/root/.acme.sh"
 ACME_BIN="$ACME_HOME/acme.sh"
-ACME_RELOAD_CMD="systemctl try-reload-or-restart naiveproxy"
+ACME_RELOAD_CMD="$ACME_HOOK reload"
 BBR_SYSCTL_FILE="/etc/sysctl.d/99-naiveproxy-bbr.conf"
 RESOLVED_DROPIN="/etc/systemd/resolved.conf.d/99-naiveproxy-nat64.conf"
 NAT64_MARK="# naiveproxy-nat64"
@@ -368,7 +380,8 @@ warpcheck(){
 }
 
 has_global_ipv4(){
-    ip -4 addr show scope global 2>/dev/null | grep -q 'inet '
+    # 排除 WARP 等虚拟隧道网卡，避免纯 IPv6 + WARP-IPv4 主机误判为具备公网 IPv4 入站
+    ip -4 addr show scope global 2>/dev/null | grep -Ev 'wgcf|warp|CloudflareWARP|tun[0-9]|tap[0-9]' | grep -q 'inet '
 }
 
 has_global_ipv6(){
@@ -440,11 +453,25 @@ remove_nat64(){
 #===============================================================================
 nft_drop_input_chains(){
     command -v nft &>/dev/null || return 0
-    nft -a list chains 2>/dev/null | awk '
-        /^table / { fam=$2; tbl=$3 }
-        /^[[:space:]]*chain / { ch=$2 }
-        /hook input/ && /policy drop/ { print fam, tbl, ch }
+    nft -n -a list ruleset 2>/dev/null | awk '
+        /^table / { fam=$2; tbl=$3; ch=""; is_input=0; hit=0 }
+        /^[[:space:]]*chain / { ch=$2; is_input=0; hit=0 }
+        /hook input/ { is_input=1; if (/policy drop/) { hit=1; print fam, tbl, ch } }
+        is_input && !hit && /^[[:space:]]+(counter[[:space:]]+packets[[:space:]]+[0-9]+[[:space:]]+bytes[[:space:]]+[0-9]+[[:space:]]+)?(drop|reject)([[:space:]]|$)/ {
+            hit=1; print fam, tbl, ch
+        }
     '
+}
+
+iptables_has_filtering(){
+    local cmd=$1 rules
+    command -v "$cmd" &>/dev/null || return 1
+    rules=$("$cmd" -S INPUT 2>/dev/null || true)
+    [[ -n $rules ]] || return 1
+    if ! grep -q '^-P INPUT ACCEPT' <<< "$rules"; then
+        return 0
+    fi
+    grep -qE -- '-j (DROP|REJECT)([[:space:]]|$)' <<< "$rules"
 }
 
 fw_backend(){
@@ -454,7 +481,7 @@ fw_backend(){
         echo firewalld
     elif [[ -n $(nft_drop_input_chains) ]]; then
         echo nftables
-    elif command -v iptables &>/dev/null || command -v ip6tables &>/dev/null; then
+    elif iptables_has_filtering iptables || { has_global_ipv6 && iptables_has_filtering ip6tables; }; then
         echo iptables
     else
         echo none
@@ -465,12 +492,13 @@ fw_rule_exists(){
     local backend=$1 port=$2 proto=$3
     case $backend in
         ufw)
-            # 仅匹配针对 Anywhere 的 ALLOW 规则，不误把 DENY/REJECT/限源 IP 当作已放行
-            ufw status 2>/dev/null | grep -qE "^${port}/${proto}[[:space:]]+ALLOW[[:space:]]+(IN[[:space:]]+)?Anywhere" ;;
+            # 仅匹配针对 Anywhere 的 ALLOW 规则，兼容无协议后缀规则 (如 443 ALLOW Anywhere)
+            ufw status 2>/dev/null | grep -qE "^${port}(/${proto})?[[:space:]]+ALLOW[[:space:]]+(IN[[:space:]]+)?Anywhere" ;;
         firewalld)
-            firewall-cmd --permanent --query-port="${port}/${proto}" &>/dev/null ;;
+            firewall-cmd --permanent --query-port="${port}/${proto}" &>/dev/null \
+                && firewall-cmd --query-port="${port}/${proto}" &>/dev/null ;;
         nftables)
-            nft list ruleset 2>/dev/null | grep -qE "${proto} dport ${port} accept comment \"naiveproxy\"" ;;
+            nft -n list ruleset 2>/dev/null | grep -qE "${proto} dport ${port} accept comment \"naiveproxy\"" ;;
         iptables)
             iptables -C INPUT -p "$proto" --dport "$port" -j ACCEPT 2>/dev/null ;;
         ip6tables)
@@ -480,13 +508,18 @@ fw_rule_exists(){
 }
 
 fw_add(){
-    local backend=$1 port=$2 proto=$3 fam tbl ch added=0
+    local backend=$1 port=$2 proto=$3 fam tbl ch added=0 ok=1
     case $backend in
         ufw)
             ufw allow "${port}/${proto}" >/dev/null 2>&1 ;;
         firewalld)
-            firewall-cmd --permanent --add-port="${port}/${proto}" >/dev/null 2>&1 && \
-            firewall-cmd --add-port="${port}/${proto}" >/dev/null 2>&1 ;;
+            if ! firewall-cmd --permanent --query-port="${port}/${proto}" &>/dev/null; then
+                firewall-cmd --permanent --add-port="${port}/${proto}" >/dev/null 2>&1 || ok=0
+            fi
+            if ! firewall-cmd --query-port="${port}/${proto}" &>/dev/null; then
+                firewall-cmd --add-port="${port}/${proto}" >/dev/null 2>&1 || ok=0
+            fi
+            [[ $ok -eq 1 ]] ;;
         nftables)
             while read -r fam tbl ch; do
                 [[ -n $fam && -n $tbl && -n $ch ]] || continue
@@ -513,7 +546,7 @@ fw_del(){
             command -v nft &>/dev/null || return 0
             while read -r fam tbl ch handle; do
                 [[ -n $handle ]] && nft delete rule "$fam" "$tbl" "$ch" handle "$handle" >/dev/null 2>&1 || true
-            done < <(nft -a list ruleset 2>/dev/null | awk -v pr="$proto" -v pt="$port" '
+            done < <(nft -n -a list ruleset 2>/dev/null | awk -v pr="$proto" -v pt="$port" '
                 /^table / { fam=$2; tbl=$3 }
                 /^[[:space:]]*chain / { ch=$2 }
                 $0 ~ (pr " dport " pt " accept comment \"naiveproxy\"") {
@@ -572,8 +605,8 @@ open_port(){
     [[ $proto_arg == both || $proto_arg == udp ]] && protos+=(udp)
 
     if [[ $backend == iptables ]]; then
-        command -v iptables &>/dev/null && subs+=(iptables)
-        command -v ip6tables &>/dev/null && has_global_ipv6 && subs+=(ip6tables)
+        has_global_ipv4 && iptables_has_filtering iptables && subs+=(iptables)
+        has_global_ipv6 && iptables_has_filtering ip6tables && subs+=(ip6tables)
     else
         subs=("$backend")
     fi
@@ -664,7 +697,16 @@ openyn(){
 #===============================================================================
 enable_bbr(){
     green "\n===== 启用 BBR 拥塞控制与 HTTP/3 UDP 缓冲优化 ====="
+    local cur_rmem cur_wmem rmem_target wmem_target
+    cur_rmem=$(sysctl -n net.core.rmem_max 2>/dev/null || echo 0)
+    cur_wmem=$(sysctl -n net.core.wmem_max 2>/dev/null || echo 0)
+    [[ $cur_rmem =~ ^[0-9]+$ ]] || cur_rmem=0
+    [[ $cur_wmem =~ ^[0-9]+$ ]] || cur_wmem=0
+    rmem_target=$(( cur_rmem > 7500000 ? cur_rmem : 7500000 ))
+    wmem_target=$(( cur_wmem > 7500000 ? cur_wmem : 7500000 ))
+
     if [[ $(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null) == bbr ]] \
+        && [[ $cur_rmem -ge 7500000 && $cur_wmem -ge 7500000 ]] \
         && [[ -f $BBR_SYSCTL_FILE ]] && grep -q 'net.core.rmem_max' "$BBR_SYSCTL_FILE" 2>/dev/null; then
         green "BBR 与 UDP 缓冲优化已经处于启用状态！"
         return 0
@@ -679,11 +721,11 @@ enable_bbr(){
     yellow "正在配置开启 BBR 与 QUIC UDP 缓冲区..."
     # /etc/sysctl.conf 在部分新系统上不再于开机时加载，改用 sysctl.d
     mkdir -p /etc/sysctl.d
-    cat > "$BBR_SYSCTL_FILE" <<'EOF'
+    write_file_atomic "$BBR_SYSCTL_FILE" 644 <<EOF
 net.core.default_qdisc=fq
 net.ipv4.tcp_congestion_control=bbr
-net.core.rmem_max=7500000
-net.core.wmem_max=7500000
+net.core.rmem_max=${rmem_target}
+net.core.wmem_max=${wmem_target}
 EOF
     sysctl -p "$BBR_SYSCTL_FILE" >/dev/null 2>&1 || true
     refresh_bbr_status
@@ -802,6 +844,7 @@ sync_runtime_permissions(){
     [[ -d $CONFIG_DIR ]] && chown "root:${SERVICE_USER}" "$CONFIG_DIR" && chmod 750 "$CONFIG_DIR"
     [[ -d $CONFIG_DIR/certs ]] && chown "root:${SERVICE_USER}" "$CONFIG_DIR/certs" && chmod 750 "$CONFIG_DIR/certs"
     [[ -f $CADDYFILE ]] && chown "root:${SERVICE_USER}" "$CADDYFILE" && chmod 640 "$CADDYFILE"
+    [[ -f $UPSTREAM_CADDY ]] && chown "root:${SERVICE_USER}" "$UPSTREAM_CADDY" && chmod 640 "$UPSTREAM_CADDY"
 
     local cert_dir
     for cert_dir in "$CONFIG_DIR"/certs/*; do
@@ -894,6 +937,7 @@ load_config(){
                 IFS=: read -r d b c k <<< "$line"
             fi
             [[ -n $d && -n $b ]] || continue
+            d="${d,,}"
             DOMAIN_BACKEND[$d]=$b
             DOMAIN_CERT[$d]=$c
             DOMAIN_KEY[$d]=$k
@@ -1079,19 +1123,46 @@ go_minor_version(){
 }
 
 install_go_official(){
-    local base ver="" json="" sha tmpdir file dl_url=""
+    local base ver="" json="" sha="" tmpdir file dl_url=""
     for base in https://go.dev/dl https://golang.google.cn/dl; do
         json=$(curl -fsSL --connect-timeout 10 -m 20 "${base}/?mode=json" 2>/dev/null) || continue
-        ver=$(echo "$json" | grep -o '"version": *"go[0-9.]*"' | head -n 1 | grep -o 'go[0-9.]*')
-        if [[ -n $ver ]]; then
+        if command -v python3 &>/dev/null; then
+            read -r ver sha < <(python3 -c '
+import json, sys
+data = json.load(sys.stdin)
+arch = sys.argv[1]
+for rel in data:
+    v = rel.get("version", "")
+    for f in rel.get("files", []):
+        if f.get("os") == "linux" and f.get("arch") == arch and f.get("kind") == "archive":
+            print(v, f.get("sha256", ""))
+            sys.exit(0)
+' "$cpu" <<< "$json" 2>/dev/null || true)
+        fi
+        if [[ -z $ver || -z $sha ]]; then
+            ver=$(echo "$json" | grep -o '"version": *"go[0-9.]*"' | head -n 1 | grep -o 'go[0-9.]*')
+            if [[ -n $ver ]]; then
+                file="${ver}.linux-${cpu}.tar.gz"
+                sha=$(echo "$json" | tr -d '[:space:]' | awk -v f="\"filename\":\"${file}\"" '
+                    BEGIN { RS="}" }
+                    index($0, f) {
+                        if (match($0, /"sha256":"[0-9a-f]+"/)) {
+                            print substr($0, RSTART + 10, RLENGTH - 11)
+                            exit
+                        }
+                    }')
+            fi
+        fi
+        if [[ -n $ver && -n $sha ]]; then
             dl_url="$base"
             break
         fi
+        ver=""
+        sha=""
     done
     [[ -n $ver ]] || { red "无法获取 Go 最新版本信息"; return 1; }
 
     file="${ver}.linux-${cpu}.tar.gz"
-    sha=$(echo "$json" | tr -d '[:space:]' | grep -o "\"filename\":\"${file}\"[^}]*" | grep -o '"sha256":"[0-9a-f]*"' | head -n 1 | cut -d'"' -f4)
     [[ -n $sha ]] || { red "无法获取 $file 的 SHA256"; return 1; }
 
     yellow "正在下载官方 Go: $file ..."
@@ -1137,48 +1208,76 @@ ensure_go(){
     green "Go 环境: $(go version)"
 }
 
+BUILD_TMPDIR=""
+BUILD_SWAPFILE="/var/naiveproxy-build.swap"
+BUILD_SWAP_CREATED=0
+BUILD_ABORTED=0
+
+cleanup_build_resources(){
+    [[ -n $BUILD_TMPDIR && -d $BUILD_TMPDIR ]] && rm -rf "$BUILD_TMPDIR"
+    BUILD_TMPDIR=""
+    if [[ $BUILD_SWAP_CREATED -eq 1 ]]; then
+        swapoff "$BUILD_SWAPFILE" 2>/dev/null || true
+        rm -f "$BUILD_SWAPFILE"
+        BUILD_SWAP_CREATED=0
+    fi
+}
+
 install_caddy_build(){
     yellow "开始在线编译..."
     ensure_nat64 ask
     if ! command -v git &>/dev/null; then
-        yellow "未检测到 git，部分 Go 模块直连拉取可能需要 git"
+        yellow "未检测到 git，正在自动安装 git (拉取 Go 模块所需)..."
+        if command -v apt-get &>/dev/null; then
+            if ! apt-get update -y || ! DEBIAN_FRONTEND=noninteractive apt-get install -y git; then
+                red "git 安装失败，无法进行在线编译"
+                return 1
+            fi
+        elif command -v dnf &>/dev/null; then
+            dnf install -y git || { red "git 安装失败，无法进行在线编译"; return 1; }
+        elif command -v yum &>/dev/null; then
+            yum install -y git || { red "git 安装失败，无法进行在线编译"; return 1; }
+        else
+            red "缺少 git，无法进行在线编译，请先手动安装 git"
+            return 1
+        fi
     fi
 
-    local total_mem swapfile="/var/naiveproxy-build.swap" swap_created=0 tmpdir="" ret=1
-    cleanup_build_resources(){
-        [[ -n $tmpdir && -d $tmpdir ]] && rm -rf "$tmpdir"
-        if [[ $swap_created -eq 1 ]]; then
-            swapoff "$swapfile" 2>/dev/null || true
-            rm -f "$swapfile"
-            swap_created=0
-        fi
-    }
-    trap cleanup_build_resources RETURN INT TERM
+    local total_mem ret=1 gopath_dir gocache_dir xcaddy_bin
+    BUILD_TMPDIR=""
+    BUILD_SWAP_CREATED=0
+    BUILD_ABORTED=0
+    trap 'BUILD_ABORTED=1; cleanup_build_resources; return 130' INT TERM
+    trap cleanup_build_resources RETURN
 
     total_mem=$(free -m 2>/dev/null | awk '/Mem:/ {print $2}')
     if [[ ${total_mem:-0} -gt 0 && $total_mem -lt 1500 ]]; then
         yellow "当前物理内存仅 ${total_mem}MB，临时配置 2GB Swap 防止编译时 OOM..."
-        if fallocate -l 2G "$swapfile" 2>/dev/null || dd if=/dev/zero of="$swapfile" bs=1M count=2048 2>/dev/null; then
-            chmod 600 "$swapfile"
-            if mkswap "$swapfile" >/dev/null 2>&1 && swapon "$swapfile" 2>/dev/null; then
-                swap_created=1
+        if fallocate -l 2G "$BUILD_SWAPFILE" 2>/dev/null || dd if=/dev/zero of="$BUILD_SWAPFILE" bs=1M count=2048 2>/dev/null; then
+            chmod 600 "$BUILD_SWAPFILE"
+            if mkswap "$BUILD_SWAPFILE" >/dev/null 2>&1 && swapon "$BUILD_SWAPFILE" 2>/dev/null; then
+                BUILD_SWAP_CREATED=1
             else
                 yellow "Swap 启用失败，继续尝试编译"
-                rm -f "$swapfile"
+                rm -f "$BUILD_SWAPFILE"
             fi
         fi
     fi
 
-    if ensure_go && go install github.com/caddyserver/xcaddy/cmd/xcaddy@latest; then
-        local xcaddy_bin
-        xcaddy_bin="$(go env GOPATH)/bin/xcaddy"
-        tmpdir=$(mktemp -d)
-        if "$xcaddy_bin" build --output "$tmpdir/caddy" \
-            --with github.com/caddyserver/forwardproxy@caddy2=github.com/klzgrad/forwardproxy@naive \
-            && "$tmpdir/caddy" list-modules 2>/dev/null | grep -q '^http\.handlers\.forward_proxy$'; then
-            chmod 755 "$tmpdir/caddy"
-            mkdir -p "${BINARY%/*}"
-            mv -f "$tmpdir/caddy" "$BINARY" && ret=0
+    if [[ $BUILD_ABORTED -eq 0 ]] && ensure_go; then
+        BUILD_TMPDIR=$(mktemp -d) || { cleanup_build_resources; trap - RETURN INT TERM; return 1; }
+        gopath_dir="$BUILD_TMPDIR/gopath"
+        gocache_dir="$BUILD_TMPDIR/gocache"
+        mkdir -p "$gopath_dir" "$gocache_dir"
+        if [[ $BUILD_ABORTED -eq 0 ]] && GOPATH="$gopath_dir" GOCACHE="$gocache_dir" go install github.com/caddyserver/xcaddy/cmd/xcaddy@latest; then
+            xcaddy_bin="$gopath_dir/bin/xcaddy"
+            if [[ $BUILD_ABORTED -eq 0 ]] && GOPATH="$gopath_dir" GOCACHE="$gocache_dir" "$xcaddy_bin" build --output "$BUILD_TMPDIR/caddy" \
+                --with github.com/caddyserver/forwardproxy@caddy2=github.com/klzgrad/forwardproxy@naive \
+                && "$BUILD_TMPDIR/caddy" list-modules 2>/dev/null | grep -q '^http\.handlers\.forward_proxy$'; then
+                chmod 755 "$BUILD_TMPDIR/caddy"
+                mkdir -p "${BINARY%/*}"
+                mv -f "$BUILD_TMPDIR/caddy" "$BINARY" && ret=0
+            fi
         fi
     fi
 
@@ -1313,6 +1412,18 @@ prompt_domain_backend(){
 #===============================================================================
 # 用户管理
 #===============================================================================
+prompt_apply_reload(){
+    [[ -f $SERVICEFILE ]] || { yellow "提示: 请在配置完成后执行【12】生成配置并启动"; return 0; }
+    local yn=""
+    readp "是否立即生成配置并热重载生效？(Y/n):" yn || return 0
+    if [[ -z $yn || $yn == y || $yn == Y ]]; then
+        generate_and_restart || return 1
+    else
+        yellow "提示: 变更暂未生效，稍后请执行【12】生成配置并热重载！"
+    fi
+    return 0
+}
+
 add_user(){
     local email=""
     echo
@@ -1330,7 +1441,7 @@ add_user(){
     [[ -n $email ]] && USER_EMAIL[$NEW_USER]=$email
     save_users || return 1
     green "用户 $NEW_USER 保存成功"
-    yellow "提示: 增删用户后请执行【12】生成配置并重启以生效！"
+    prompt_apply_reload
 }
 
 del_user(){
@@ -1352,7 +1463,11 @@ del_user(){
     fname="${user//[^A-Za-z0-9_-]/_}"
     rm -f "$NAIVE_DIR/v2rayn_${fname}.json"
     green "用户 $user 已删除"
-    yellow "提示: 请执行【12】生成配置并重启以使变更生效！"
+    if [[ ${#USER_PASS[@]} -gt 0 ]]; then
+        prompt_apply_reload
+    else
+        yellow "提示: 已无剩余用户，请先添加用户或停止服务"
+    fi
 }
 
 list_users(){
@@ -1397,7 +1512,11 @@ add_domain(){
     DOMAIN_CERT_SRC[$NEW_DOMAIN]="${DOMAIN_CERT_SRC[$NEW_DOMAIN]:-}"
     save_domains || return 1
     green "域名 $NEW_DOMAIN 添加成功（反代伪装: $(backend_url "$NEW_BACKEND")）"
-    yellow "请选择【11】申请或配置该域名的 TLS 证书"
+    if [[ -s ${DOMAIN_CERT[$NEW_DOMAIN]:-} ]]; then
+        prompt_apply_reload
+    else
+        yellow "请选择【11】申请或配置该域名的 TLS 证书"
+    fi
 }
 
 del_domain(){
@@ -1420,7 +1539,11 @@ del_domain(){
     unset 'DOMAIN_BACKEND[$domain]' 'DOMAIN_CERT[$domain]' 'DOMAIN_KEY[$domain]' 'DOMAIN_CERT_SRC[$domain]'
     save_domains || return 1
     green "域名 $domain 及其证书/续期任务已删除"
-    yellow "提示: 请执行【12】生成配置并重启以生效！"
+    if [[ ${#DOMAIN_BACKEND[@]} -gt 0 ]]; then
+        prompt_apply_reload
+    else
+        yellow "提示: 已无剩余域名，如需停用服务请执行【14】"
+    fi
 }
 
 get_cert_status_desc(){
@@ -1483,15 +1606,18 @@ write_acme_hook(){
     mkdir -p "$CONFIG_DIR"
     cat > "$ACME_HOOK" <<'EOF'
 #!/bin/sh
-# 由 naiveproxy.sh 生成：acme.sh standalone 模式需要临时空出 80 端口
+# 由 naiveproxy.sh 生成：acme.sh standalone 端口协调与续期权限自愈钩子
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 STATE=/run/naiveproxy-acme-stopped
+CONFIG_DIR=/etc/naiveproxy
+SERVICE_USER=naiveproxy
 
 pid_to_service() {
     pid=$1
     unit=""
     if command -v ps >/dev/null 2>&1; then
         unit=$(ps -o unit= -p "$pid" 2>/dev/null | tr -d '[:space:]')
+        [ "$unit" = "-" ] && unit=""
     fi
     if [ -z "$unit" ] && [ -r "/proc/$pid/cgroup" ]; then
         unit=$(sed -n 's|.*/\([^/]*\.service\)$|\1|p' "/proc/$pid/cgroup" 2>/dev/null | head -n 1)
@@ -1501,16 +1627,34 @@ pid_to_service() {
     esac
 }
 
+sync_perms_for_reload() {
+    id -u "$SERVICE_USER" >/dev/null 2>&1 || return 0
+    [ -d "$CONFIG_DIR" ] && chown "root:$SERVICE_USER" "$CONFIG_DIR" && chmod 750 "$CONFIG_DIR"
+    [ -d "$CONFIG_DIR/certs" ] && chown "root:$SERVICE_USER" "$CONFIG_DIR/certs" && chmod 750 "$CONFIG_DIR/certs"
+    [ -f "$CONFIG_DIR/Caddyfile" ] && chown "root:$SERVICE_USER" "$CONFIG_DIR/Caddyfile" && chmod 640 "$CONFIG_DIR/Caddyfile"
+    [ -f "$CONFIG_DIR/upstream.caddy" ] && chown "root:$SERVICE_USER" "$CONFIG_DIR/upstream.caddy" && chmod 640 "$CONFIG_DIR/upstream.caddy"
+    for cert_dir in "$CONFIG_DIR"/certs/*; do
+        [ -d "$cert_dir" ] || continue
+        chown "root:$SERVICE_USER" "$cert_dir" 2>/dev/null || true
+        chmod 750 "$cert_dir" 2>/dev/null || true
+        [ -f "$cert_dir/cert.crt" ] && chown "root:$SERVICE_USER" "$cert_dir/cert.crt" && chmod 644 "$cert_dir/cert.crt"
+        [ -f "$cert_dir/private.key" ] && chown "root:$SERVICE_USER" "$cert_dir/private.key" && chmod 640 "$cert_dir/private.key"
+    done
+}
+
 case "$1" in
     pre)
         pids=$(ss -Htlnp 'sport = :80' 2>/dev/null | grep -o 'pid=[0-9]*' | cut -d= -f2 | sort -u)
         [ -z "$pids" ] && exit 0
-        touch "$STATE"
         for p in $pids; do
             svc=$(pid_to_service "$p")
-            [ -z "$svc" ] && continue
+            if [ -z "$svc" ]; then
+                echo "naiveproxy acme-hook: port 80 occupied by non-systemd pid $p" >&2
+                continue
+            fi
             if systemctl is-active --quiet "$svc" 2>/dev/null; then
                 if systemctl stop "$svc" 2>/dev/null; then
+                    [ -f "$STATE" ] || : > "$STATE"
                     grep -Fqx "$svc" "$STATE" 2>/dev/null || printf '%s\n' "$svc" >> "$STATE"
                 fi
             fi
@@ -1523,6 +1667,11 @@ case "$1" in
             done < "$STATE"
             rm -f "$STATE"
         fi
+        ;;
+    reload)
+        sync_perms_for_reload
+        systemctl try-reload-or-restart naiveproxy
+        exit $?
         ;;
 esac
 exit 0
@@ -1564,9 +1713,12 @@ acme_conf_get(){
 
 acme_conf_set(){
     local conf=$1 key=$2 val=$3 b64=${4:-} tmp
-    [[ -n $b64 ]] && val="__ACME_BASE64__START_$(printf '%s' "$val" | base64 -w0)__ACME_BASE64__END_"
+    if [[ -n $b64 ]]; then
+        val="__ACME_BASE64__START_$(printf '%s' "$val" | base64 | tr -d '\n')__ACME_BASE64__END_"
+    fi
     tmp=$(mktemp "${conf}.XXXXXX") || return 1
-    if awk -v k="$key" -v line="${key}='${val}'" '
+    if ACME_CONF_KEY="$key" ACME_CONF_LINE="${key}='${val}'" awk '
+        BEGIN { k = ENVIRON["ACME_CONF_KEY"]; line = ENVIRON["ACME_CONF_LINE"] }
         index($0, k "=") == 1 { if (!done) print line; done = 1; next }
         { print }
         END { if (!done) print line }' "$conf" > "$tmp" && chmod 600 "$tmp" && mv -f "$tmp" "$conf"; then
@@ -1576,18 +1728,32 @@ acme_conf_set(){
     return 1
 }
 
-# 判断某域名在 acme.sh 中的续期任务是否由本脚本托管，避免误删/误改外部服务证书
-is_acme_managed_domain(){
-    local d=$1 c_path conf real_full
-    [[ ${DOMAIN_CERT_SRC[$d]:-} == "manual" ]] && return 1
-    c_path=${DOMAIN_CERT[$d]:-}
-    [[ -n $c_path ]] || return 1
-    conf=$(acme_domain_conf "$d" 2>/dev/null) || return 1
-    real_full=$(acme_conf_get "$conf" Le_RealFullChainPath)
-    if [[ $real_full == "$c_path" ]]; then
+acme_conf_del(){
+    local conf=$1 key=$2 tmp
+    [[ -f $conf ]] || return 0
+    tmp=$(mktemp "${conf}.XXXXXX") || return 1
+    if ACME_CONF_KEY="$key" awk '
+        BEGIN { k = ENVIRON["ACME_CONF_KEY"] }
+        index($0, k "=") == 1 { next }
+        { print }' "$conf" > "$tmp" && chmod 600 "$tmp" && mv -f "$tmp" "$conf"; then
         return 0
     fi
-    if [[ ${DOMAIN_CERT_SRC[$d]:-} == "acme" ]]; then
+    rm -f "$tmp"
+    return 1
+}
+
+# 判断某域名在 acme.sh 中的续期任务是否由本脚本托管，避免误删/误改外部服务证书
+is_acme_managed_domain(){
+    local d=$1 c_path conf real_full default_cert
+    [[ ${DOMAIN_CERT_SRC[$d]:-} == "manual" ]] && return 1
+    c_path=${DOMAIN_CERT[$d]:-}
+    default_cert="$CONFIG_DIR/certs/$d/cert.crt"
+    conf=$(acme_domain_conf "$d" 2>/dev/null) || return 1
+    real_full=$(acme_conf_get "$conf" Le_RealFullChainPath)
+    if [[ -n $real_full && ( $real_full == "$c_path" || $real_full == "$default_cert" ) ]]; then
+        return 0
+    fi
+    if [[ -n $c_path && ${DOMAIN_CERT_SRC[$d]:-} == "acme" ]]; then
         return 0
     fi
     return 1
@@ -1613,20 +1779,32 @@ cleanup_domain_acme(){
     done
 }
 
+# 纯本地离线判断主机级别是否强制需要 --listen-v6 (不发起 DNS 或外网请求)
+acme_host_forces_ipv6_listen(){
+    has_global_ipv6 || return 1
+    has_global_ipv4 || return 0
+    [[ $wgcfv4 =~ on|plus ]] && return 0
+    return 1
+}
+
+# 过滤 getent ahostsv6 返回的 IPv4-mapped (::ffff:) 与常见 NAT64 合成前缀
+filter_real_ipv6_addrs(){
+    grep -Ev '^(::ffff:|64:ff9b:|2a00:1098:2[bc]:|2001:67c:2b0:|2a01:4f8:c2c:123f:)'
+}
+
 # 判断 acme.sh --standalone 是否需要传 --listen-v6 (兼顾纯 IPv6、WARP-IPv4 及仅 AAAA 域名)
 acme_needs_ipv6_listen(){
     local domain=$1
     has_global_ipv6 || return 1
-    # 1. 主机无公网 IPv4 接口地址 (纯 IPv6 主机)
-    if ! has_global_ipv4; then
-        return 0
-    fi
-    # 2. IPv4 出口由 WARP 接管，公网入站只能走 IPv6
+    # 1. 主机无非隧道公网 IPv4 接口地址 (纯 IPv6 主机)
+    has_global_ipv4 || return 0
+    # 2. 独立调用时确保已检测 WARP 状态；IPv4 出口由 WARP 接管时公网入站只能走 IPv6
+    [[ -n $wgcfv4 ]] || warpcheck
     [[ $wgcfv4 =~ on|plus ]] && return 0
-    # 3. 检查域名解析记录 (排除 DNS64 合成的 64:ff9b:: 与 nat64.net 前缀)
+    # 3. 检查域名解析记录 (排除 ::ffff: IPv4 映射及常见 DNS64 合成前缀)
     local v4_ips="" v6_ips="" local_v6="" ip6
     v4_ips=$(getent ahostsv4 "$domain" 2>/dev/null | awk '{print $1}' | sort -u || true)
-    v6_ips=$(getent ahostsv6 "$domain" 2>/dev/null | awk '{print $1}' | grep -Ev '^(64:ff9b:|2a00:1098:2[bc]:)' | sort -u || true)
+    v6_ips=$(getent ahostsv6 "$domain" 2>/dev/null | awk '{print $1}' | filter_real_ipv6_addrs | sort -u || true)
     if [[ -n $v6_ips && -z $v4_ips ]]; then
         return 0
     fi
@@ -1643,9 +1821,11 @@ acme_needs_ipv6_listen(){
 }
 
 #===============================================================================
-# 自动检测并修复 Crontab 任务与证书自动续期钩子 (不联网、不重启服务)
+# 自动检测并修复 Crontab 任务与证书自动续期钩子
+# 参数: offline (默认，启动面板时不联网不查 DNS) | online (签发/doctor --fix 时做完整 DNS 检测)
 #===============================================================================
 fix_acme_cron_and_hooks(){
+    local mode=${1:-offline}
     [[ -x $ACME_BIN ]] || return 0
     write_acme_hook
 
@@ -1662,7 +1842,7 @@ fix_acme_cron_and_hooks(){
     fi
 
     # 仅为明确由本脚本托管的域名补齐/更新续期配置，避免接管外部工具的证书
-    local d conf c_path k_path changed v
+    local d conf c_path k_path changed v need_v6=0
     for d in "${!DOMAIN_BACKEND[@]}"; do
         [[ ${DOMAIN_CERT_SRC[$d]:-} == "manual" ]] && continue
         c_path=${DOMAIN_CERT[$d]:-}
@@ -1692,8 +1872,16 @@ fix_acme_cron_and_hooks(){
             if [[ $(acme_conf_get "$conf" Le_PostHook) != "$ACME_HOOK post" ]]; then
                 acme_conf_set "$conf" Le_PostHook "$ACME_HOOK post" base64 && changed=1
             fi
-            if acme_needs_ipv6_listen "$d" && [[ $(acme_conf_get "$conf" Le_Listen_V6) != "1" ]]; then
+            need_v6=0
+            if [[ $mode == online ]]; then
+                acme_needs_ipv6_listen "$d" && need_v6=1
+            else
+                acme_host_forces_ipv6_listen && need_v6=1
+            fi
+            if [[ $need_v6 -eq 1 && $(acme_conf_get "$conf" Le_Listen_V6) != "1" ]]; then
                 acme_conf_set "$conf" Le_Listen_V6 "1" && changed=1
+            elif [[ $mode == online && $need_v6 -eq 0 && -n $(acme_conf_get "$conf" Le_Listen_V6) ]]; then
+                has_global_ipv6 || { acme_conf_del "$conf" Le_Listen_V6 && changed=1; }
             fi
         fi
         [[ $changed -eq 1 ]] && yellow "已更新域名 $d 的证书自动续期配置"
@@ -1705,7 +1893,7 @@ fix_acme_cron_and_hooks(){
 # acme.sh 安装与签发
 #===============================================================================
 ensure_acme(){
-    local email="$1" tmpdir
+    local email="$1" tmpdir fresh_install=0
 
     if [[ ! -f $ACME_BIN ]]; then
         command -v crontab &>/dev/null || { red "缺少 crontab，无法配置证书自动续期，请先安装 cron/cronie"; return 1; }
@@ -1720,11 +1908,14 @@ ensure_acme(){
         local ret=$?
         rm -rf "$tmpdir"
         [[ $ret -eq 0 ]] || { red "acme.sh 安装失败"; return 1; }
+        fresh_install=1
     fi
 
     [[ -x $ACME_BIN ]] || chmod +x "$ACME_BIN" 2>/dev/null
     [[ -x $ACME_BIN ]] || { red "acme.sh 安装失败: $ACME_BIN 不存在或不可执行"; return 1; }
-    "$ACME_BIN" --set-default-ca --server letsencrypt >/dev/null 2>&1 || true
+    if [[ $fresh_install -eq 1 ]]; then
+        "$ACME_BIN" --set-default-ca --server letsencrypt >/dev/null 2>&1 || true
+    fi
     if [[ -n $email && -f $ACME_HOME/account.conf ]]; then
         local cur_email
         cur_email=$(acme_conf_get "$ACME_HOME/account.conf" ACCOUNT_EMAIL)
@@ -1732,13 +1923,13 @@ ensure_acme(){
             "$ACME_BIN" --update-account -m "$email" >/dev/null 2>&1 || true
         fi
     fi
-    fix_acme_cron_and_hooks
+    fix_acme_cron_and_hooks offline
 }
 
 # 返回 0 = 已签发或证书仍有效；通过全局变量 ACME_LAST_ECC 告知调用方是否为 ECC 证书
 ACME_LAST_ECC=0
 issue_cert_standalone(){
-    local domain="$1" email="$2" force=() listen_args=() key_args=(-k ec-256) existing_conf="" yn="" ret
+    local domain="$1" email="$2" force=() listen_args=() key_args=(-k ec-256) existing_conf="" cur_keylen="" yn="" ret
 
     ensure_acme "$email" || return 1
     if ! command -v socat &>/dev/null && ! command -v python3 &>/dev/null && ! command -v python &>/dev/null; then
@@ -1757,12 +1948,13 @@ issue_cert_standalone(){
         if [[ $yn == y || $yn == Y ]]; then
             force=(--force)
         else
-            # 沿用现有证书密钥类型，避免已有 ECC 时被 -k 2048 触发重新签发
+            # 沿用现有证书密钥类型与长度，避免触发非预期的重新签发
+            cur_keylen=$(acme_conf_get "$existing_conf" Le_Keylength)
             if acme_conf_is_ecc "$existing_conf"; then
-                key_args=(-k ec-256)
+                key_args=(-k "${cur_keylen:-ec-256}")
                 ACME_LAST_ECC=1
             else
-                key_args=(-k 2048)
+                key_args=(-k "${cur_keylen:-2048}")
                 ACME_LAST_ECC=0
             fi
         fi
@@ -1771,6 +1963,8 @@ issue_cert_standalone(){
     if acme_needs_ipv6_listen "$domain"; then
         listen_args=(--listen-v6)
         blue "检测到 IPv6 入站环境，Standalone 模式自动启用 --listen-v6"
+    else
+        listen_args=(--listen-v4)
     fi
 
     yellow "使用 Standalone 模式通过 Let's Encrypt 申请证书..."
@@ -1995,6 +2189,7 @@ generate_caddyfile(){
         printf '\thttp_port %s\n' "${1:-80}"
         printf '\thttps_port %s\n' "${PROXY_PORTS[0]}"
         printf '\tauto_https off\n'
+        printf '\tgrace_period 5s\n'
         printf '}\n\n'
 
         # 通配端口块统一处理代理 CONNECT：
@@ -2002,7 +2197,7 @@ generate_caddyfile(){
         # 2) 已知 SNI 先经 forward_proxy 鉴权，鉴权失败按实际 SNI 精准回退到各自伪装后端
         printf '%s {\n' "${catch_all%, }"
         printf '\ttls %s %s\n' "$FALLBACK_CERT" "$FALLBACK_KEY"
-        printf '\t@known_sni expression {http.request.tls.server_name} in [%s]\n' "$sni_list"
+        printf '\t@known_sni expression {http.request.tls.server_name}.lowerAscii() in [%s]\n' "$sni_list"
         printf '\thandle @known_sni {\n'
         printf '\t\troute {\n'
         printf '\t\t\tforward_proxy {\n'
@@ -2012,10 +2207,13 @@ generate_caddyfile(){
         printf '\t\t\t\thide_ip\n'
         printf '\t\t\t\thide_via\n'
         printf '\t\t\t\tprobe_resistance\n'
+        if [[ -f $UPSTREAM_CADDY ]]; then
+            printf '\t\t\t\timport %s\n' "$UPSTREAM_CADDY"
+        fi
         printf '\t\t\t}\n'
         for (( i = 0; i < ${#domains[@]}; i++ )); do
             d="${domains[$i]}"
-            printf "\t\t\t@sni_%d expression {http.request.tls.server_name} == '%s'\n" "$i" "$d"
+            printf "\t\t\t@sni_%d expression {http.request.tls.server_name}.lowerAscii() == '%s'\n" "$i" "$d"
             printf '\t\t\thandle @sni_%d {\n' "$i"
             emit_reverse_proxy_block "${DOMAIN_BACKEND[$d]}" $'\t\t\t\t'
             printf '\t\t\t}\n'
@@ -2089,10 +2287,18 @@ restart_service(){
     suss_service
 }
 
+print_apply_summary(){
+    local users=() domains=()
+    mapfile -t users < <(usable_users)
+    mapfile -t domains < <(usable_domains)
+    green "生效摘要: 端口 [${PROXY_PORTS[*]}] | 域名 [${domains[*]}] | 有效用户数 ${#users[@]}"
+    blue "提示: 执行 na share 或菜单【17】查看节点分享链接与客户端配置"
+}
+
 generate_and_restart(){
     generate_caddyfile || return 1
     reload_or_restart_service || return 1
-    show_share
+    print_apply_summary
 }
 
 start_service(){
@@ -2279,7 +2485,7 @@ apply_ports_change(){
     local old_ports=("$@")
     save_ports || return 1
     if generate_caddyfile && reload_or_restart_service; then
-        show_share
+        print_apply_summary
         return 0
     fi
     red "端口变更未生效，已恢复为: ${old_ports[*]}"
@@ -2455,10 +2661,72 @@ update_kernel(){
 }
 
 #===============================================================================
-# 一键安装向导 (配置失败时自动回滚原有配置)
+# 一键安装向导 (配置失败或中断时自动回滚原有配置及本次新增规则)
 #===============================================================================
+QI_BACKUP_DIR=""
+QI_IS_FRESH=1
+QI_HAD_SERVICE=0
+QI_ACTIVE=0
+
+rollback_quick_install(){
+    [[ $QI_ACTIVE -eq 1 ]] || return 0
+    QI_ACTIVE=0
+
+    # 撤销本次安装过程新添加的防火墙规则
+    if [[ -f $FW_STATE_FILE ]]; then
+        local line b p proto
+        while IFS= read -r line; do
+            [[ -z $line ]] && continue
+            if [[ ! -f $QI_BACKUP_DIR/firewall.state ]] || ! grep -Fqx "$line" "$QI_BACKUP_DIR/firewall.state" 2>/dev/null; then
+                read -r b p proto <<< "$line"
+                [[ -n $b && -n $p && -n $proto ]] && fw_del "$b" "$p" "$proto"
+            fi
+        done < "$FW_STATE_FILE"
+    fi
+
+    if [[ -n $QI_BACKUP_DIR && -f $QI_BACKUP_DIR/firewall.state ]]; then
+        cp -af "$QI_BACKUP_DIR/firewall.state" "$FW_STATE_FILE" 2>/dev/null || true
+        chmod 600 "$FW_STATE_FILE" 2>/dev/null || true
+    else
+        rm -f "$FW_STATE_FILE"
+    fi
+    if [[ -n $QI_BACKUP_DIR && -f $QI_BACKUP_DIR/firewall.pref ]]; then
+        cp -af "$QI_BACKUP_DIR/firewall.pref" "$FW_PREF_FILE" 2>/dev/null || true
+        chmod 600 "$FW_PREF_FILE" 2>/dev/null || true
+    else
+        rm -f "$FW_PREF_FILE"
+    fi
+
+    if [[ $QI_IS_FRESH -eq 1 ]]; then
+        if [[ $QI_HAD_SERVICE -eq 0 && -f $SERVICEFILE ]]; then
+            systemctl disable naiveproxy >/dev/null 2>&1 || true
+            rm -f "$SERVICEFILE"
+            systemctl daemon-reload 2>/dev/null || true
+        fi
+        rm -f "$USERS_FILE" "$DOMAINS_FILE" "$PORTS_FILE" "$CADDYFILE"
+        USER_PASS=()
+        USER_EMAIL=()
+        DOMAIN_BACKEND=()
+        DOMAIN_CERT=()
+        DOMAIN_KEY=()
+        DOMAIN_CERT_SRC=()
+        PROXY_PORTS=(443)
+        yellow "全新安装未完成，已清理半成品配置与本次新增防火墙规则"
+    elif [[ -n $QI_BACKUP_DIR && -d $QI_BACKUP_DIR ]]; then
+        cp -af "$QI_BACKUP_DIR"/* "$CONFIG_DIR/" 2>/dev/null || true
+        chmod 600 "$USERS_FILE" "$DOMAINS_FILE" "$PORTS_FILE" "$FW_STATE_FILE" "$FW_PREF_FILE" 2>/dev/null || true
+        [[ -f $CADDYFILE ]] && sync_runtime_permissions
+        load_config
+        load_fw_pref
+        yellow "安装未完成，已恢复原有用户/域名/端口与防火墙配置"
+    fi
+
+    [[ -n $QI_BACKUP_DIR && -d $QI_BACKUP_DIR ]] && rm -rf "$QI_BACKUP_DIR"
+    QI_BACKUP_DIR=""
+}
+
 quick_install(){
-    local rein="" port="" backup_dir=""
+    local rein="" port="" show_yn=""
     local prev_domains=() prev_ports=() d p
 
     ensure_config_dirs || return 1
@@ -2466,67 +2734,66 @@ quick_install(){
     mapfile -t prev_domains < <(sorted_domains)
     prev_ports=("${PROXY_PORTS[@]}")
 
+    QI_IS_FRESH=1
+    [[ -f $SERVICEFILE ]] && QI_HAD_SERVICE=1 || QI_HAD_SERVICE=0
     if [[ -s $CADDYFILE ]]; then
+        QI_IS_FRESH=0
         yellow "检测到已存在 NaiveProxy 配置，继续安装将重新初始化用户、域名与端口配置。"
         readp "是否继续全新安装？(y/n):" rein || return 1
         [[ $rein != y && $rein != Y ]] && { blue "已取消"; return 0; }
-        backup_dir=$(mktemp -d) || return 1
-        cp -a "$USERS_FILE" "$DOMAINS_FILE" "$PORTS_FILE" "$backup_dir/" 2>/dev/null || true
     fi
 
-    rollback_quick_install(){
-        if [[ -n $backup_dir && -d $backup_dir ]]; then
-            cp -a "$backup_dir"/* "$CONFIG_DIR/" 2>/dev/null || true
-            chmod 600 "$USERS_FILE" "$DOMAINS_FILE" "$PORTS_FILE" 2>/dev/null || true
-            rm -rf "$backup_dir"
-            load_config
-            yellow "安装未完成，已恢复原有用户/域名/端口配置"
-        fi
-    }
+    QI_BACKUP_DIR=$(mktemp -d) || return 1
+    cp -a "$USERS_FILE" "$DOMAINS_FILE" "$PORTS_FILE" "$CADDYFILE" "$FW_STATE_FILE" "$FW_PREF_FILE" "$QI_BACKUP_DIR/" 2>/dev/null || true
+    QI_ACTIVE=1
+    trap 'rollback_quick_install; trap - RETURN INT TERM; return 130' INT TERM
+    trap 'rollback_quick_install' RETURN
 
     ensure_nat64 ask
-    check_deps auto || { rollback_quick_install; return 1; }
-    install_caddy || { rollback_quick_install; return 1; }
-    install_service || { rollback_quick_install; return 1; }
+    check_deps auto || return 1
+    install_caddy || return 1
+    install_service || return 1
 
     echo
     yellow "===== 配置首个用户 ====="
-    prompt_user_pass || { rollback_quick_install; return 1; }
+    prompt_user_pass || return 1
 
     echo
     yellow "===== 配置首个域名 ====="
-    prompt_domain_backend || { rollback_quick_install; return 1; }
+    prompt_domain_backend || return 1
 
     echo
     yellow "===== 设置监听端口 ====="
-    readp "请输入主端口 [1-65535]（回车默认 443）:" port || { rollback_quick_install; return 1; }
+    readp "请输入主端口 [1-65535]（回车默认 443）:" port || return 1
     [[ -z $port ]] && port="443"
-    valid_port "$port" || { red "端口格式不合法"; rollback_quick_install; return 1; }
-    [[ $port == 80 ]] && { red "80 端口用于证书签发，不能作为代理端口"; rollback_quick_install; return 1; }
-    check_port "$port" || { red "端口 $port 已被其他进程占用"; rollback_quick_install; return 1; }
+    valid_port "$port" || { red "端口格式不合法"; return 1; }
+    [[ $port == 80 ]] && { red "80 端口用于证书签发，不能作为代理端口"; return 1; }
+    check_port "$port" || { red "端口 $port 已被其他进程占用"; return 1; }
 
     USER_PASS=()
     USER_EMAIL=()
     USER_PASS[$NEW_USER]=$NEW_PASS
-    save_users || { rollback_quick_install; return 1; }
+    save_users || return 1
 
     DOMAIN_BACKEND=()
     DOMAIN_CERT=()
     DOMAIN_KEY=()
     DOMAIN_CERT_SRC=()
     DOMAIN_BACKEND[$NEW_DOMAIN]=$NEW_BACKEND
-    save_domains || { rollback_quick_install; return 1; }
+    save_domains || return 1
 
     PROXY_PORTS=("$port")
-    save_ports || { rollback_quick_install; return 1; }
+    save_ports || return 1
 
-    openyn || { rollback_quick_install; return 1; }
-    apply_cert "$NEW_DOMAIN" norestart || { rollback_quick_install; return 1; }
-    generate_caddyfile 80 || { rollback_quick_install; return 1; }
+    openyn || return 1
+    apply_cert "$NEW_DOMAIN" norestart || return 1
+    generate_caddyfile 80 || return 1
 
     if suss_service; then
+        QI_ACTIVE=0
+        trap - RETURN INT TERM
         # 全新安装成功后，再清理重装前已被替换掉的旧域名证书续期与旧端口规则
-        if [[ -n $backup_dir && -d $backup_dir ]]; then
+        if [[ $QI_IS_FRESH -eq 0 ]]; then
             for d in "${prev_domains[@]}"; do
                 if [[ $d != "$NEW_DOMAIN" ]]; then
                     local old_c="$CONFIG_DIR/certs/$d/cert.crt"
@@ -2539,14 +2806,18 @@ quick_install(){
             for p in "${prev_ports[@]}"; do
                 [[ $p != "$port" ]] && close_port "$p"
             done
-            rm -rf "$backup_dir"
         fi
+        [[ -n $QI_BACKUP_DIR && -d $QI_BACKUP_DIR ]] && rm -rf "$QI_BACKUP_DIR"
+        QI_BACKUP_DIR=""
         install_shortcut || yellow "快捷命令 na 安装失败，可手动执行 bash $INSTALL_SCRIPT"
-        show_share
-    else
-        rollback_quick_install
-        return 1
+        print_apply_summary
+        if [[ -t 0 ]]; then
+            readp "是否立即显示节点分享信息 (含明文凭据)？(y/N):" show_yn || show_yn="n"
+            [[ $show_yn == y || $show_yn == Y ]] && show_share
+        fi
+        return 0
     fi
+    return 1
 }
 
 #===============================================================================
@@ -2631,6 +2902,257 @@ view_log(){
 }
 
 #===============================================================================
+# 系统与节点自检 (doctor)
+#===============================================================================
+doctor_check(){
+    local fix_mode=0 passes=0 warns=0 fails=0
+    [[ ${1:-} == "--fix" || ${1:-} == "fix" ]] && fix_mode=1
+
+    doc_pass(){ passes=$((passes + 1)); echo -e "  ${green}[PASS]${plain} $1"; }
+    doc_warn(){ warns=$((warns + 1)); echo -e "  ${yellow}[WARN]${plain} $1"; }
+    doc_fail(){ fails=$((fails + 1)); echo -e "  ${red}[FAIL]${plain} $1"; }
+
+    echo
+    green "===== NaiveProxy 系统与节点自检 ====="
+    load_config
+
+    if [[ $fix_mode -eq 1 ]]; then
+        blue "正在执行自动修复 (--fix): 同步权限、服务单元与 ACME 续期钩子..."
+        ensure_service_user || true
+        sync_runtime_permissions
+        upgrade_service_file
+        fix_acme_cron_and_hooks online
+    fi
+
+    # 1. 二进制、服务单元、运行用户与 Admin API
+    local ver="" self_pid="" run_user=""
+    if [[ -x $BINARY ]]; then
+        ver=$(installed_caddy_version || true)
+        if "$BINARY" list-modules 2>/dev/null | grep -qx 'http\.handlers\.forward_proxy'; then
+            doc_pass "Caddy 二进制就绪: $BINARY (${ver:-unknown})"
+        else
+            doc_fail "Caddy 二进制缺少 http.handlers.forward_proxy 模块: $BINARY"
+        fi
+    else
+        doc_fail "未找到可执行内核: $BINARY"
+    fi
+
+    if [[ -f $SERVICEFILE ]]; then
+        if systemctl is-active --quiet naiveproxy 2>/dev/null; then
+            self_pid=$(systemctl show -p MainPID --value naiveproxy 2>/dev/null || true)
+            if [[ $self_pid =~ ^[1-9][0-9]*$ ]]; then
+                run_user=$(ps -o user= -p "$self_pid" 2>/dev/null | tr -d '[:space:]' || true)
+            fi
+            if [[ $run_user == "$SERVICE_USER" ]]; then
+                doc_pass "服务运行中 (PID $self_pid, 运行用户: $run_user)"
+            else
+                doc_warn "服务运行中但运行用户为 '${run_user:-unknown}' (期望: $SERVICE_USER)"
+            fi
+            if [[ -S $ADMIN_SOCK ]]; then
+                doc_pass "私有 Admin Unix Socket 就绪: $ADMIN_SOCK"
+            else
+                doc_warn "未检测到私有 Admin Socket: $ADMIN_SOCK"
+            fi
+        else
+            doc_fail "naiveproxy 服务未运行"
+        fi
+    else
+        doc_fail "未安装 systemd 服务文件: $SERVICEFILE"
+    fi
+
+    if ss -Htlnp 2>/dev/null | grep -q '127\.0\.0\.1:2019\b'; then
+        doc_warn "检测到 127.0.0.1:2019 处于监听状态 (旧版 Caddy Admin 端口未收口)"
+    else
+        doc_pass "127.0.0.1:2019 未暴露"
+    fi
+
+    # 2. Caddyfile 存在性、未生效变更与语法校验
+    if [[ -f $CADDYFILE ]]; then
+        if config_has_unapplied_changes; then
+            doc_warn "检测到 users/domains/ports 晚于 Caddyfile 修改，请执行 na reload 或【12】"
+        else
+            doc_pass "Caddyfile 与配置文件同步"
+        fi
+        if [[ -x $BINARY ]]; then
+            if "$BINARY" validate --config "$CADDYFILE" --adapter caddyfile >/dev/null 2>&1; then
+                doc_pass "Caddyfile 语法与模块校验通过"
+            else
+                doc_fail "Caddyfile 校验未通过: $CADDYFILE"
+            fi
+        fi
+    else
+        doc_fail "缺少配置文件: $CADDYFILE"
+    fi
+
+    # 3. 端口监听与防火墙规则
+    local p fw_b tcp_ok udp_ok ss_out=""
+    if [[ $self_pid =~ ^[1-9][0-9]*$ ]]; then
+        ss_out=$(ss -Htulnp 2>/dev/null | grep "pid=${self_pid}," || true)
+    fi
+    fw_b=$(fw_backend)
+    blue "  防火墙后端: $fw_b (AUTO_OPEN_FW=$AUTO_OPEN_FW)"
+    for p in "${PROXY_PORTS[@]}"; do
+        if [[ -n $ss_out ]]; then
+            tcp_ok=0; udp_ok=0
+            grep -qE "^tcp[[:space:]].*:${p}[[:space:]]" <<< "$ss_out" && tcp_ok=1
+            grep -qE "^udp[[:space:]].*:${p}[[:space:]]" <<< "$ss_out" && udp_ok=1
+            if [[ $tcp_ok -eq 1 && $udp_ok -eq 1 ]]; then
+                doc_pass "端口 $p TCP + UDP (HTTP/3) 均正常监听"
+            else
+                doc_fail "端口 $p 监听不完整 (TCP=$tcp_ok UDP=$udp_ok)"
+            fi
+        fi
+        if [[ $fw_b != none ]]; then
+            local fw_sub="$fw_b"
+            [[ $fw_b == iptables ]] && fw_sub="iptables"
+            if [[ $fw_b != iptables ]]; then
+                if fw_rule_exists "$fw_sub" "$p" tcp && fw_rule_exists "$fw_sub" "$p" udp; then
+                    doc_pass "防火墙 ($fw_b) 已放行 $p/tcp 与 $p/udp"
+                else
+                    doc_warn "防火墙 ($fw_b) 未完全放行 $p/tcp 与 $p/udp"
+                fi
+            else
+                if has_global_ipv4 && iptables_has_filtering iptables; then
+                    if fw_rule_exists iptables "$p" tcp && fw_rule_exists iptables "$p" udp; then
+                        doc_pass "iptables 已放行 $p/tcp 与 $p/udp"
+                    else
+                        doc_warn "iptables 未完全放行 $p/tcp 与 $p/udp"
+                    fi
+                fi
+                if has_global_ipv6 && iptables_has_filtering ip6tables; then
+                    if fw_rule_exists ip6tables "$p" tcp && fw_rule_exists ip6tables "$p" udp; then
+                        doc_pass "ip6tables 已放行 $p/tcp 与 $p/udp"
+                    else
+                        doc_warn "ip6tables 未完全放行 $p/tcp 与 $p/udp"
+                    fi
+                fi
+            fi
+        fi
+    done
+
+    # 4. 用户、域名、证书权限与 DNS 解析
+    local users=() domains=() d c_file k_file end_date exp_epoch now_epoch days_left
+    local v4_ips v6_ips key_grp key_mode conf
+    mapfile -t users < <(usable_users)
+    mapfile -t domains < <(sorted_domains)
+    if [[ ${#users[@]} -gt 0 ]]; then
+        doc_pass "有效用户数: ${#users[@]}"
+    else
+        doc_fail "无可用用户"
+    fi
+    if [[ ${#domains[@]} -eq 0 ]]; then
+        doc_fail "未配置任何域名"
+    fi
+
+    local has_acme=0
+    for d in "${domains[@]}"; do
+        c_file=${DOMAIN_CERT[$d]:-}
+        k_file=${DOMAIN_KEY[$d]:-}
+        if [[ -s $c_file && -s $k_file ]] && validate_cert_key_pair "$c_file" "$k_file" >/dev/null 2>&1; then
+            end_date=$(openssl x509 -enddate -noout -in "$c_file" 2>/dev/null | cut -d= -f2 || true)
+            exp_epoch=$(date -d "$end_date" +%s 2>/dev/null || true)
+            now_epoch=$(date +%s)
+            if [[ -n $exp_epoch ]]; then
+                days_left=$(( (exp_epoch - now_epoch) / 86400 ))
+                if [[ $days_left -le 0 ]]; then
+                    doc_fail "域名 $d 证书已过期"
+                elif [[ $days_left -le 15 ]]; then
+                    doc_warn "域名 $d 证书剩余 ${days_left} 天 (建议检查自动续期)"
+                else
+                    doc_pass "域名 $d 证书有效 (剩余 ${days_left} 天)"
+                fi
+            else
+                doc_pass "域名 $d 证书与私钥匹配"
+            fi
+        else
+            doc_fail "域名 $d 证书或私钥缺失/不匹配"
+        fi
+
+        if [[ -f $k_file ]] && id -u "$SERVICE_USER" &>/dev/null; then
+            key_grp=$(stat -c '%G' "$k_file" 2>/dev/null || true)
+            key_mode=$(stat -c '%a' "$k_file" 2>/dev/null || true)
+            if [[ $key_grp == "$SERVICE_USER" && ( $key_mode == 640 || $key_mode == 644 || $key_mode == 440 ) ]]; then
+                doc_pass "域名 $d 私钥权限可由 $SERVICE_USER 读取 (${key_grp}:${key_mode})"
+            else
+                doc_warn "域名 $d 私钥权限异常 (${key_grp}:${key_mode})，可运行 na doctor --fix 修复"
+            fi
+        fi
+
+        v4_ips=$(getent ahostsv4 "$d" 2>/dev/null | awk '{print $1}' | sort -u | paste -sd, - || true)
+        v6_ips=$(getent ahostsv6 "$d" 2>/dev/null | awk '{print $1}' | filter_real_ipv6_addrs | sort -u | paste -sd, - || true)
+        if [[ -n $v4_ips || -n $v6_ips ]]; then
+            doc_pass "域名 $d DNS 解析: A=[${v4_ips:-无}] AAAA=[${v6_ips:-无}]"
+        else
+            doc_warn "域名 $d 当前无法解析到任何 A/AAAA 记录"
+        fi
+
+        if [[ ${DOMAIN_CERT_SRC[$d]:-} != "manual" ]]; then
+            has_acme=1
+            if conf=$(acme_domain_conf "$d" 2>/dev/null); then
+                local rcmd pre post
+                rcmd=$(acme_conf_get "$conf" Le_ReloadCmd)
+                pre=$(acme_conf_get "$conf" Le_PreHook)
+                post=$(acme_conf_get "$conf" Le_PostHook)
+                if [[ $rcmd == "$ACME_RELOAD_CMD" ]] \
+                    && { [[ $(acme_conf_get "$conf" Le_Webroot) != no ]] || [[ $pre == "$ACME_HOOK pre" && $post == "$ACME_HOOK post" ]]; }; then
+                    doc_pass "域名 $d acme.sh 续期钩子配置正确"
+                else
+                    doc_warn "域名 $d acme.sh 续期钩子未对齐 (可运行 na doctor --fix)"
+                fi
+                if acme_needs_ipv6_listen "$d" && [[ $(acme_conf_get "$conf" Le_Listen_V6) != "1" ]]; then
+                    doc_warn "域名 $d 处于 IPv6 入站环境但 Le_Listen_V6 未启用 (可运行 na doctor --fix)"
+                fi
+            else
+                doc_warn "域名 $d 未在 $ACME_HOME 找到续期配置"
+            fi
+        fi
+    done
+
+    if [[ $has_acme -eq 1 && -x $ACME_BIN ]]; then
+        if crontab -l 2>/dev/null | grep -q "acme\.sh.*--cron"; then
+            doc_pass "acme.sh 自动续期 cron 任务已配置"
+        else
+            doc_warn "未检测到 acme.sh cron 自动续期任务"
+        fi
+    fi
+
+    # 5. 可选 upstream.caddy 与 BBR/UDP 缓冲
+    if [[ -f $UPSTREAM_CADDY ]]; then
+        if [[ -f $CADDYFILE ]] && grep -Fq "import $UPSTREAM_CADDY" "$CADDYFILE"; then
+            doc_pass "已集成自定义上游配置: $UPSTREAM_CADDY"
+        else
+            doc_warn "存在 $UPSTREAM_CADDY 但尚未写入 Caddyfile (可运行 na reload)"
+        fi
+    fi
+
+    refresh_bbr_status
+    local rmem wmem
+    rmem=$(sysctl -n net.core.rmem_max 2>/dev/null || echo 0)
+    wmem=$(sysctl -n net.core.wmem_max 2>/dev/null || echo 0)
+    if [[ $bbr == bbr && ${rmem:-0} -ge 7500000 && ${wmem:-0} -ge 7500000 ]]; then
+        doc_pass "BBR 已启用且 UDP 缓冲区充足 (rmem_max=$rmem, wmem_max=$wmem)"
+    else
+        doc_warn "BBR/UDP 缓冲未达最优 (BBR=$bbr, rmem_max=$rmem, wmem_max=$wmem，可执行菜单【21】)"
+    fi
+
+    echo
+    green "自检汇总: 通过=${passes} 警告=${warns} 异常=${fails}"
+    [[ $fails -eq 0 ]]
+}
+
+doctor_menu(){
+    local yn=""
+    if ! doctor_check; then
+        readp "检测到异常，是否尝试自动修复权限与续期钩子 (--fix)？(y/N):" yn || return 1
+        if [[ $yn == y || $yn == Y ]]; then
+            doctor_check --fix
+        fi
+        return 1
+    fi
+    return 0
+}
+
+#===============================================================================
 # 主菜单
 #===============================================================================
 main_menu(){
@@ -2676,6 +3198,7 @@ main_menu(){
         green "19. 更新脚本"
         green "20. 更新内核"
         green "21. 开启 BBR 与 QUIC 拥塞/缓冲优化"
+        green "22. 系统与节点自检 (doctor)"
         green " 0. 退出脚本"
         red "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~"
 
@@ -2687,9 +3210,12 @@ main_menu(){
         else
             echo -e "NaiveProxy状态: ${red}未安装${plain}"
         fi
+        if config_has_unapplied_changes; then
+            echo -e "${yellow}⚠ 检测到用户/域名/端口配置尚未生效，请执行【12】生成配置并热重载${plain}"
+        fi
         red "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~"
 
-        readp "请输入数字【0-21】:" Input || exit 0
+        readp "请输入数字【0-22】:" Input || exit 0
         case "$Input" in
             1) run_action quick_install;;
             2) run_action uninstall;;
@@ -2712,20 +3238,69 @@ main_menu(){
             19) run_action update_script;;
             20) run_action update_kernel;;
             21) run_action enable_bbr;;
+            22) run_action doctor_menu;;
             0) exit 0;;
-            *) red "输入错误，请输入 0-21 之间的数字"; pause;;
+            *) red "输入错误，请输入 0-22 之间的数字"; pause;;
         esac
     done
 }
 
 #===============================================================================
-# 程序入口
+# 命令行子命令与程序入口
 #===============================================================================
+cli_usage(){
+    cat <<'EOF'
+用法: na [子命令]
+  (无参数)         启动交互式管理面板
+  status           查看运行与系统状态
+  reload           生成 Caddyfile 并热重载服务
+  share            输出节点分享链接与客户端配置
+  doctor [--fix]   检查服务、证书、端口、防火墙与续期钩子 (--fix 自动修复)
+  help             显示此帮助信息
+EOF
+}
+
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+    case "${1:-}" in
+        -h|--help|help)
+            cli_usage
+            exit 0
+            ;;
+    esac
     [[ $EUID -ne 0 ]] && yellow "请以root模式运行脚本" && exit 1
-    blue "正在初始化面板并检测系统环境，请稍候..."
-    get_system_info
-    check_deps ask || yellow "依赖未完整安装，部分功能可能受限"
-    init_config || { red "初始化配置目录失败"; exit 1; }
-    main_menu
+    case "${1:-}" in
+        "")
+            blue "正在初始化面板并检测系统环境，请稍候..."
+            get_system_info
+            check_deps ask || yellow "依赖未完整安装，部分功能可能受限"
+            init_config || { red "初始化配置目录失败"; exit 1; }
+            main_menu
+            ;;
+        status)
+            get_system_info
+            init_config || exit 1
+            show_status
+            ;;
+        reload)
+            get_system_info
+            init_config || exit 1
+            generate_and_restart
+            ;;
+        share)
+            get_system_info
+            init_config || exit 1
+            show_share
+            ;;
+        doctor)
+            shift
+            get_system_info
+            init_config || exit 1
+            doctor_check "$@"
+            ;;
+        *)
+            red "未知子命令: $1"
+            cli_usage
+            exit 1
+            ;;
+    esac
 fi

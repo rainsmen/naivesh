@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       caddy_version:
-        description: "Caddy tag to build (e.g. v2.11.2)"
+        description: "Caddy tag to build (e.g. v2.11.9)"
         required: true
-        default: "v2.11.2"
+        default: "v2.11.9"
       forwardproxy_ref:
         description: "klzgrad/forwardproxy git ref or commit"
         required: true
@@ -29,9 +29,11 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.25.x"
+          go-version: "1.26.x"
       - name: Install xcaddy
-        run: go install github.com/caddyserver/xcaddy/cmd/xcaddy@latest
+        run: |
+          go install github.com/caddyserver/xcaddy/cmd/xcaddy@latest
+          "$(go env GOPATH)/bin/xcaddy" version
       - name: Build caddy (${{ matrix.arch }})
         env:
           CGO_ENABLED: "0"
@@ -46,13 +48,21 @@ jobs:
           if [ "${{ matrix.arch }}" = "amd64" ]; then
             dist/caddy version
             dist/caddy list-modules | grep -Fxq 'http.handlers.forward_proxy'
+            {
+              echo "xcaddy: $($(go env GOPATH)/bin/xcaddy version 2>&1 | head -n 1)"
+              echo "caddy: $(dist/caddy version)"
+              dist/caddy build-info | grep -E 'forwardproxy|caddyserver/caddy' || true
+            } | tee dist/build-meta.txt
           fi
           tar -C dist -czf "caddy2-naive-linux-${{ matrix.arch }}.tar.gz" caddy
           sha256sum "caddy2-naive-linux-${{ matrix.arch }}.tar.gz"
       - uses: actions/upload-artifact@v4
         with:
           name: caddy-${{ matrix.arch }}
-          path: caddy2-naive-linux-${{ matrix.arch }}.tar.gz
+          path: |
+            caddy2-naive-linux-${{ matrix.arch }}.tar.gz
+            dist/build-meta.txt
+          if-no-files-found: ignore
 
   release:
     needs: build
@@ -73,10 +83,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           tag="caddy-${{ inputs.caddy_version }}"
+          notes="Built reproducibly with xcaddy (${{ inputs.caddy_version }}, forwardproxy@${{ inputs.forwardproxy_ref }})."
+          if [ -f dist/build-meta.txt ]; then
+            notes="${notes}"$'\n\n```text\n'"$(cat dist/build-meta.txt)"$'\n```'
+          fi
           if gh release view "$tag" >/dev/null 2>&1; then
             gh release upload "$tag" dist/caddy2-naive-linux-amd64.tar.gz dist/caddy2-naive-linux-arm64.tar.gz dist/SHA256SUMS --clobber
+            gh release edit "$tag" --notes "$notes"
           else
             gh release create "$tag" dist/caddy2-naive-linux-amd64.tar.gz dist/caddy2-naive-linux-arm64.tar.gz dist/SHA256SUMS \
               --title "Caddy ${{ inputs.caddy_version }} + NaiveProxy forwardproxy" \
-              --notes "Built reproducibly with xcaddy (${{ inputs.caddy_version }}, forwardproxy@${{ inputs.forwardproxy_ref }})."
+              --notes "$notes"
           fi

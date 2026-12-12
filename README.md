@@ -61,3 +61,19 @@ bash <(curl -Ls https://raw.githubusercontent.com/rainsmen/naivesh/main/naivepro
 - **17 查看节点分享信息**: 批量查看所有用户的 H2/H3 节点链接、二维码与 V2rayN 客户端配置。
 - **18 查看服务日志**: 查看最近 50 行运行日志，支持实时日志追踪（`Ctrl+C` 返回菜单）。
 - **21 开启 BBR 与 QUIC 拥塞/缓冲优化**: 一键开启 BBR + FQ 并调优 HTTP/3 UDP 缓冲区。
+- **22 系统与节点自检 (doctor)**: 一键检查服务状态、低权运行用户、监听端口、防火墙、证书有效期与可读性、DNS 解析及 `acme.sh` 续期钩子。
+
+## 命令行子命令 & 扩展配置
+
+安装快捷命令 `na` 后，也支持非交互子命令快速运维：
+
+```bash
+na status          # 查看运行与系统状态
+na reload          # 生成 Caddyfile 并热重载服务
+na share           # 查看节点分享链接与客户端配置
+na doctor          # 检查服务、证书、端口、防火墙与续期钩子
+na doctor --fix    # 检查并自动修复权限、服务单元与 ACME 续期钩子
+na help            # 查看子命令帮助
+```
+
+如需在 `forward_proxy` 块内挂载自定义上游出口（如本地 SOCKS5 通道），可创建 `/etc/naiveproxy/upstream.caddy`，脚本在生成 `Caddyfile` 时会自动引入该文件 (`import /etc/naiveproxy/upstream.caddy`)。
